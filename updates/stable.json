@@ -2,13 +2,13 @@
   "schemaVersion": 1,
   "appId": "com.logcatx.app",
   "channel": "stable",
-  "version": "0.9.6",
-  "publishedAt": "2026-11-26T15:24:15.3080998Z",
+  "version": "0.9.7",
+  "publishedAt": "2026-12-19T15:51:27.4158428Z",
   "target": "windows-x64",
   "asset": {
-    "url": "https://github.com/Shawlaw/LogcatX/releases/download/v0.9.6/LogcatX_0.9.6_windows_x64_portable_6182333.zip",
-    "sha256": "e6aa7a9982fd6e4a15fa8f4df48af35a89859a178debe50dbf52024fbfcc89f7",
-    "size": 4479906
+    "url": "https://github.com/Shawlaw/LogcatX/releases/download/v0.9.7/LogcatX_0.9.7_windows_x64_portable_8f39e1d.zip",
+    "sha256": "86ce1ea1569d65f1e543fed44953a0cfb6ef5d72476745d128ec7b1d929fe7e2",
+    "size": 4482078
   },
-  "notesUrl": "https://raw.githubusercontent.com/Shawlaw/LogcatX/master/updates/notes/0.9.6.md"
+  "notesUrl": "https://raw.githubusercontent.com/Shawlaw/LogcatX/master/updates/notes/0.9.7.md"
 }
