@@ -12,7 +12,7 @@ use crate::{
     transfer::{TransferState, TransferTask},
 };
 use eframe::egui::{self, Align, Color32, RichText};
-use std::thread;
+use std::{collections::HashSet, thread};
 
 /// Header cells (checkbox, sort buttons, kind label) share one exact height
 /// so they sit on a common center line (trial bug 17); plain `ui.horizontal`
@@ -99,6 +99,65 @@ pub(crate) fn sort_entries(entries: &mut [RemoteEntry], sort: FilesSort) {
     });
 }
 
+// Key-up can arrive in the same frame as mouse-up. Keyboard and accessibility
+// activation have no mouse event, so keep the current modifiers for them.
+fn files_click_modifiers(input: &egui::InputState) -> egui::Modifiers {
+    input
+        .events
+        .iter()
+        .rev()
+        .find_map(|event| match event {
+            egui::Event::PointerButton {
+                button: egui::PointerButton::Primary,
+                pressed: false,
+                modifiers,
+                ..
+            } => Some(*modifiers),
+            _ => None,
+        })
+        .unwrap_or(input.modifiers)
+}
+
+#[derive(Default)]
+pub(super) struct FilesSelection {
+    names: HashSet<String>,
+    // A name survives sorting. Row indices include the parent shortcut and
+    // the visible slice changes as the user scrolls.
+    anchor: Option<String>,
+}
+
+impl FilesSelection {
+    fn replace_with<'a>(&mut self, entries: impl IntoIterator<Item = &'a RemoteEntry>) {
+        self.anchor = None;
+        self.names = entries
+            .into_iter()
+            .map(|entry| entry.name.clone())
+            .collect();
+    }
+
+    fn click(&mut self, sorted: &[RemoteEntry], index: usize, modifiers: egui::Modifiers) {
+        if modifiers.shift
+            && let Some(anchor) = &self.anchor
+            && let Some(start) = sorted.iter().position(|entry| entry.name == *anchor)
+        {
+            if !modifiers.command {
+                self.names.clear();
+            }
+            let range = &sorted[start.min(index)..=start.max(index)];
+            self.names
+                .extend(range.iter().map(|entry| entry.name.clone()));
+            return;
+        }
+
+        // Plain clicks already support picking non-adjacent items.
+        let name = &sorted[index].name;
+        if !self.names.remove(name) {
+            self.names.insert(name.clone());
+        }
+        self.anchor = (!self.names.is_empty()).then(|| name.clone());
+    }
+}
+
 impl AdbCollectorApp {
     /// First entry to the Files page: pick a device and open /sdcard.
     /// Runs its auto-navigation exactly ONCE per page entry — a failed
@@ -176,13 +235,13 @@ impl AdbCollectorApp {
         let generation = self.files_list_generation;
         self.files_list_loading = true;
         self.files_error = None;
-        // Entering a different directory drops the old listing immediately
-        // so the user sees one loading state instead of stale rows that
-        // suddenly swap (field-trial bug 5).
-        if self.files_entries_path.as_ref() != Some(&self.files_cwd) {
-            self.files_entries.clear();
-            self.files_selected.clear();
-        }
+        // Even an identical path can belong to a new device or run-as
+        // package. Never leave actions targeting the previous listing live.
+        self.files_entries.clear();
+        self.files_selection = FilesSelection::default();
+        self.files_delete_pending = None;
+        self.files_rename_target = None;
+        self.files_move_mode = false;
         let tx = self.tx.clone();
         let adb_path = self.config.adb_path.clone();
         let path = self.files_cwd.clone();
@@ -285,15 +344,11 @@ impl AdbCollectorApp {
                     directories
                 );
                 self.files_error = None;
-                self.files_entries_path = Some(self.files_cwd.clone());
                 self.files_entries = entries;
-                self.files_selected.clear();
             }
             Err(err) => {
                 log::warn!("Files: listing {} failed: {err}", self.files_cwd);
                 self.files_entries.clear();
-                self.files_entries_path = None;
-                self.files_selected.clear();
                 self.files_error = Some(err);
             }
         }
@@ -315,7 +370,7 @@ impl AdbCollectorApp {
     fn files_selected_paths(&self) -> Vec<RemotePath> {
         self.files_entries
             .iter()
-            .filter(|entry| self.files_selected.contains(&entry.name))
+            .filter(|entry| self.files_selection.names.contains(&entry.name))
             .filter_map(|entry| self.files_cwd.join(&entry.name).ok())
             .collect()
     }
@@ -596,19 +651,15 @@ impl AdbCollectorApp {
                     let chip = format!("★ {}", favorite.name);
                     let chip_response =
                         ui.add(egui::Button::new(RichText::new(chip).small()).small());
-                    if chip_response.clicked() {
-                        if let Some(serial) = &self.files_serial
-                            && favorite.device.as_deref() != Some(serial.as_str())
-                        {
-                            // Device-level favorite for another device: switch.
-                            if let Some(serial) = favorite.device.clone() {
-                                self.files_serial = Some(serial);
-                            }
+                    if chip_response.clicked()
+                        && let Ok(target) = RemotePath::new(&favorite.path)
+                    {
+                        // Only switch devices together with a valid navigation,
+                        // which also invalidates the previous selection.
+                        if let Some(serial) = &favorite.device {
+                            self.files_serial = Some(serial.clone());
                         }
-                        if let Ok(target) = RemotePath::new(&favorite.path) {
-                            let target = target.clone();
-                            self.files_navigate(target);
-                        }
+                        self.files_navigate(target);
                     }
                     if chip_response
                         .on_hover_text(format!(
@@ -648,19 +699,44 @@ impl AdbCollectorApp {
             ui.label(RichText::new(self.tr("files.loading")).weak());
         }
 
+        // Text edits handle their own Ctrl+A without consuming the key event.
+        // Floating dialogs are drawn after this page, so check their layers too.
+        if !self.files_entries.is_empty()
+            && ui.input(|input| {
+                input.events.iter().any(|event| {
+                    matches!(event, egui::Event::Key {
+                        key: egui::Key::A, pressed: true, modifiers, ..
+                    } if modifiers.command_only())
+                })
+            })
+            // Tab and accessibility can focus a row or button. Only text edits
+            // need Ctrl+A for their own selection on this page.
+            && ui
+                .memory(|memory| memory.focused())
+                .is_none_or(|id| egui::TextEdit::load_state(ui.ctx(), id).is_none())
+            && !ui.memory(|memory| {
+                memory.any_popup_open()
+                    || memory.layer_ids().any(|layer| {
+                        layer.order == egui::Order::Middle && memory.areas().is_visible(&layer)
+                    })
+            })
+            && ui.input_mut(|input| input.consume_key(egui::Modifiers::COMMAND, egui::Key::A))
+        {
+            self.files_selection.replace_with(&self.files_entries);
+        }
+
         // Operation bar (PRD §5/§6.6).
-        ui.horizontal(|ui| {
+        ui.horizontal_wrapped(|ui| {
             if ui
                 .button(format!("⬆ {}", self.tr("files.upload")))
                 .clicked()
             {
                 self.files_pick_upload();
             }
-            let selected = self.files_selected_paths();
-            let download_enabled = !selected.is_empty();
+            let selection_count = self.files_selection.names.len();
             if ui
                 .add_enabled(
-                    download_enabled,
+                    selection_count > 0,
                     egui::Button::new(format!("⬇ {}", self.tr("files.download"))),
                 )
                 .clicked()
@@ -698,8 +774,6 @@ impl AdbCollectorApp {
                 self.files_rename_target = Some(name);
                 self.files_move_mode = true;
             }
-            let selection_count = self.files_selected.len();
-            let any_dir = self.files_selected_contains_directory();
             if ui
                 .add_enabled(
                     selection_count > 0,
@@ -708,20 +782,44 @@ impl AdbCollectorApp {
                 .clicked()
             {
                 self.files_delete_pending = Some(crate::models::FilesDeletePending {
-                    names: self.files_selected.iter().cloned().collect(),
-                    contains_directory: any_dir,
+                    names: self.files_selection.names.iter().cloned().collect(),
+                    contains_directory: self.files_selected_contains_directory(),
                 });
             }
-            if selection_count > 0 {
-                ui.label(
-                    RichText::new(self.tr_args(
-                        "files.selected_count",
-                        &[("count", selection_count.to_string())],
-                    ))
+            let is_file = |entry: &RemoteEntry| matches!(entry.kind, RemoteEntryKind::File);
+            if ui
+                .add_enabled(
+                    self.files_entries.iter().any(is_file),
+                    egui::Button::new(self.tr("files.select_files")),
+                )
+                .clicked()
+            {
+                self.files_selection
+                    .replace_with(self.files_entries.iter().filter(|entry| is_file(entry)));
+            }
+            // Reserve the same toolbar space before the first click so wrapping
+            // cannot move the listing under the pointer during a double-click.
+            if ui
+                .add_enabled(
+                    !self.files_selection.names.is_empty(),
+                    egui::Button::new(self.tr("files.clear_selection")),
+                )
+                .clicked()
+            {
+                self.files_selection = FilesSelection::default();
+            }
+            let count = self.files_selection.names.len();
+            ui.add_sized(
+                [94.0, ui.spacing().interact_size.y],
+                egui::Label::new(
+                    RichText::new(
+                        self.tr_args("files.selected_count", &[("count", count.to_string())]),
+                    )
                     .small()
                     .weak(),
-                );
-            }
+                )
+                .truncate(),
+            );
         });
 
         ui.add_space(4.0);
@@ -749,23 +847,25 @@ impl AdbCollectorApp {
                 // height (its children end up mid-panel and everything
                 // below is pushed off-screen) — trial bug 11.
                 ui.horizontal(|ui| {
-                    let all_selected = !sorted.is_empty()
-                        && sorted
-                            .iter()
-                            .all(|entry| self.files_selected.contains(&entry.name));
-                    if super::styled_checkbox_sized(
-                        ui,
-                        egui::vec2(18.0, HEADER_ROW_HEIGHT),
-                        &mut all_selected.clone(),
-                        "",
-                    )
-                    .changed()
+                    ui.spacing_mut().interact_size.y = HEADER_ROW_HEIGHT;
+                    let count = self.files_selection.names.len();
+                    let mut all_selected = !sorted.is_empty() && count == sorted.len();
+                    let partial = count > 0 && !all_selected;
+                    let response = super::with_check_mark_colors(ui, |ui| {
+                        ui.add_enabled(
+                            !sorted.is_empty(),
+                            egui::Checkbox::new(&mut all_selected, self.tr("menu.select_all"))
+                                .indeterminate(partial),
+                        )
+                    });
+                    if response
+                        .on_hover_text(self.tr("files.selection_hint"))
+                        .changed()
                     {
                         if all_selected {
-                            self.files_selected =
-                                sorted.iter().map(|entry| entry.name.clone()).collect();
+                            self.files_selection.replace_with(&sorted);
                         } else {
-                            self.files_selected.clear();
+                            self.files_selection = FilesSelection::default();
                         }
                     }
                     self.files_sort_button(ui, FilesSortField::Name, self.tr("files.col_name"));
@@ -848,7 +948,8 @@ impl AdbCollectorApp {
                             };
                             let is_dir = matches!(kind, RemoteEntryKind::Directory);
                             let mut selected =
-                                !is_parent_entry && self.files_selected.contains(&name);
+                                !is_parent_entry && self.files_selection.names.contains(&name);
+                            let mut select = false;
                             let mut open = false;
                             let mut download_file = false;
                             let mut probe_link = false;
@@ -856,24 +957,17 @@ impl AdbCollectorApp {
                             // comment above — centered rows adopt the full
                             // remaining height inside this scroll context.
                             ui.horizontal(|ui| {
-                                if !is_parent_entry
-                                    && super::styled_checkbox_sized(
+                                if is_parent_entry {
+                                    // Occupies the checkbox column.
+                                    ui.add_space(18.0);
+                                } else {
+                                    select = super::styled_checkbox_sized(
                                         ui,
                                         egui::vec2(18.0, CELL_HEIGHT),
                                         &mut selected,
                                         "",
                                     )
-                                    .changed()
-                                {
-                                    if selected {
-                                        self.files_selected.insert(name.clone());
-                                    } else {
-                                        self.files_selected.remove(&name);
-                                    }
-                                }
-                                if is_parent_entry {
-                                    // Occupies the checkbox column.
-                                    ui.add_space(18.0);
+                                    .changed();
                                 }
                                 let icon = match kind {
                                     RemoteEntryKind::Directory => "📁",
@@ -927,13 +1021,12 @@ impl AdbCollectorApp {
                                         open = true;
                                     }
                                 } else if name_response.clicked() {
-                                    if selected {
-                                        self.files_selected.remove(&name);
-                                    } else {
-                                        self.files_selected.insert(name.clone());
-                                    }
+                                    select = true;
                                 }
-                                if !is_parent_entry && name_response.double_clicked() {
+                                if !is_parent_entry
+                                    && name_response.double_clicked()
+                                    && ui.input(files_click_modifiers).is_none()
+                                {
                                     if is_dir {
                                         open = true;
                                     } else if matches!(kind, RemoteEntryKind::Symlink) {
@@ -1018,6 +1111,13 @@ impl AdbCollectorApp {
                                     .selectable(false),
                                 );
                             });
+                            if select {
+                                self.files_selection.click(
+                                    &sorted,
+                                    index - usize::from(parent_row.is_some()),
+                                    ui.input(files_click_modifiers),
+                                );
+                            }
                             if open {
                                 if is_parent_entry {
                                     if let Some(parent) = parent_row.clone() {
@@ -1116,15 +1216,15 @@ impl AdbCollectorApp {
     }
 
     fn files_single_selected_name(&self) -> Option<String> {
-        if self.files_selected.len() != 1 {
+        if self.files_selection.names.len() != 1 {
             return None;
         }
-        self.files_selected.iter().next().cloned()
+        self.files_selection.names.iter().next().cloned()
     }
 
     fn files_selected_contains_directory(&self) -> bool {
         self.files_entries.iter().any(|entry| {
-            self.files_selected.contains(&entry.name)
+            self.files_selection.names.contains(&entry.name)
                 && matches!(entry.kind, RemoteEntryKind::Directory)
         })
     }
@@ -1507,8 +1607,10 @@ impl AdbCollectorApp {
             }
         }
 
-        if let Some(pending) = self.files_delete_pending.clone() {
+        if let Some(pending) = &self.files_delete_pending {
             let mut open = true;
+            let mut confirm = false;
+            let mut cancel = false;
             egui::Window::new(self.tr("files.delete"))
                 .open(&mut open)
                 .collapsible(false)
@@ -1522,32 +1624,30 @@ impl AdbCollectorApp {
                     if pending.contains_directory {
                         ui.label(self.tr("files.delete_confirm_dirs"));
                     }
-                    let preview = pending
-                        .names
-                        .iter()
-                        .take(8)
-                        .cloned()
-                        .collect::<Vec<_>>()
-                        .join(", ");
+                    let preview = pending.names[..pending.names.len().min(8)].join(", ");
                     ui.label(RichText::new(preview).small().weak());
                     ui.horizontal(|ui| {
-                        if ui.button(self.tr("files.delete_confirm_button")).clicked() {
-                            let targets = self.files_selected_paths();
-                            self.files_delete_pending = None;
-                            self.files_spawn_op(move |fs| {
-                                for target in targets {
-                                    fs.delete(&target).map_err(|err| err.to_string())?;
-                                }
-                                Ok(())
-                            });
-                        }
-                        if ui.button(self.tr("files.cancel")).clicked() {
-                            self.files_delete_pending = None;
-                        }
+                        confirm = ui.button(self.tr("files.delete_confirm_button")).clicked();
+                        cancel = ui.button(self.tr("files.cancel")).clicked();
                     });
                 });
-            if !open {
+            if !open || cancel {
                 self.files_delete_pending = None;
+            } else if confirm {
+                // The background list is still interactive. Use the selection
+                // captured when confirmation opened, even if it changed since.
+                let targets: Vec<_> = pending
+                    .names
+                    .iter()
+                    .filter_map(|name| self.files_cwd.join(name).ok())
+                    .collect();
+                self.files_delete_pending = None;
+                self.files_spawn_op(move |fs| {
+                    for target in targets {
+                        fs.delete(&target).map_err(|err| err.to_string())?;
+                    }
+                    Ok(())
+                });
             }
         }
 
@@ -1615,11 +1715,14 @@ impl AdbCollectorApp {
 }
 
 #[cfg(test)]
+mod selection_tests;
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use crate::remote_fs::RemoteEntry;
 
-    fn entry(name: &str, dir: bool, size: u64, mtime: Option<u64>) -> RemoteEntry {
+    pub(super) fn entry(name: &str, dir: bool, size: u64, mtime: Option<u64>) -> RemoteEntry {
         RemoteEntry {
             name: name.to_owned(),
             kind: if dir {

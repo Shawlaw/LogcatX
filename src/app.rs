@@ -273,9 +273,6 @@ pub struct AdbCollectorApp {
     files_serial: Option<String>,
     files_run_as_package: Option<String>,
     files_cwd: remote_fs::RemotePath,
-    /// Directory the currently displayed entries belong to; navigating
-    /// elsewhere clears the listing immediately (no stale flash).
-    files_entries_path: Option<remote_fs::RemotePath>,
     /// Whether the Files page auto-navigation already ran for this visit
     /// (prevents per-frame re-requests when a listing fails).
     files_page_opened: bool,
@@ -285,7 +282,7 @@ pub struct AdbCollectorApp {
     files_op_generation: u64,
     files_list_loading: bool,
     files_error: Option<String>,
-    files_selected: HashSet<String>,
+    files_selection: files::FilesSelection,
     files_sort: files::FilesSort,
     files_path_input: String,
     files_run_as_input: String,
@@ -519,7 +516,6 @@ impl AdbCollectorApp {
             files_serial: None,
             files_run_as_package: None,
             files_cwd: remote_fs::RemotePath::root(),
-            files_entries_path: None,
             files_page_opened: false,
             files_history: Vec::new(),
             files_entries: Vec::new(),
@@ -527,7 +523,7 @@ impl AdbCollectorApp {
             files_op_generation: 0,
             files_list_loading: false,
             files_error: None,
-            files_selected: HashSet::new(),
+            files_selection: files::FilesSelection::default(),
             files_sort: files::FilesSort::default(),
             files_path_input: "/".to_owned(),
             files_run_as_input: String::new(),

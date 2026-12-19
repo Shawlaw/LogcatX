@@ -4,6 +4,19 @@ All notable changes to this project will be documented in this file.
 
 - 中文版更新日志：[`CHANGELOG.md`](./CHANGELOG.md)
 
+## [0.9.7] - 2026-12-19
+
+### Multiple selection in Device Files
+
+- Use **Select files only** to download regular files from the current folder without including folders or symbolic links. The toolbar shows the selected count and offers **Clear selection**.
+- Click a name or checkbox to toggle one item. After choosing a starting item, `Shift`+click the end of a range to select it in the current sort order. Use `Ctrl+Shift`+click to add that range to your existing selection.
+- Click **Select all** in the header or press `Ctrl+A` to select every item in the current folder, including off-screen items, folders and symbolic links. Selection skips `..` and does not descend into subfolders. In text fields, `Ctrl+A` selects only the text.
+
+### Fixed
+
+- The header checkbox now selects and clears the entire list reliably and shows a mixed state for partial selections.
+- Refreshing the list or changing folders or devices clears the previous selection immediately. Batch deletion uses the items selected when the confirmation dialog opened, so later changes cannot alter the deletion targets.
+
 ## [0.9.6] - 2026-11-26
 
 ### Added

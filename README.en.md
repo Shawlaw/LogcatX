@@ -17,7 +17,7 @@ A small desktop GUI tool for collecting `adb logcat` logs from multiple Android 
 
 - platform: **Windows**
 - distribution: **portable zip** (ships the app plus an update helper; in-app updates included)
-- current milestone: **v0.9.6**
+- current milestone: **v0.9.7**
 
 ## Screenshots
 
@@ -69,6 +69,20 @@ These screenshots show the current Windows UI for the Devices page and the Setti
 - in-app update checks plus a once-daily automatic check (first window open after 08:00); updates are signature-verified and install with one download-and-restart action
 - network proxy configuration can automatically use `HTTPS_PROXY` / `HTTP_PROXY` / `ALL_PROXY`, or a custom unauthenticated HTTP / SOCKS5 proxy; settings can test the proxy configuration against the GitHub homepage or a custom HTTPS URL
 - shared infrastructure now comes from the public [DeskFoundry](https://github.com/Shawlaw/DeskFoundry) monorepo
+
+## Selecting items in Device Files
+
+To download every regular file in the current folder, click **Select files only**, check the count in the toolbar, then click **Download**. Folders and symbolic links stay unchecked.
+
+| Action | Result |
+| --- | --- |
+| Click or `Ctrl`+click a name or checkbox | Toggle that item and keep the rest of the selection |
+| Click a starting item, then `Shift`+click an ending item | Replace the selection with the range in the current sort order, including both endpoints |
+| `Ctrl+Shift`+click an ending item | Add the range to the existing selection |
+| Click **Select all** in the header or press `Ctrl+A` | Select every item in the current folder, including off-screen items, folders and symbolic links |
+| Click **Clear selection** or click **Select all** again when all items are selected | Clear the selection |
+
+Selection skips the parent shortcut (`..`) and stops at the current folder level. In a text field, `Ctrl+A` selects only the text. Refreshing the list or changing folders or devices clears the selection.
 
 ## scrcpy launch options
 
